@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="ca">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AGENDA XEVI — v4.3</title>
+  <meta name="description" content="Agenda per a serveis discrecionals amb descans diari 11h/9h (màx 3), descans setmanal (45h o 24–<45h amb compensació) i calendari net." />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style> body { background: #f8fafc; } </style>
+<link rel="manifest" href="manifest.webmanifest">
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import React, { useEffect, useMemo, useRef, useState } from "https://esm.sh/react@18.2.0";
+    import { createRoot } from "https://esm.sh/react-dom@18.2.0/client";
+    import { v4 as uuid } from "https://esm.sh/uuid@9.0.1?bundle";
+    import {
+      format, addMinutes, differenceInMinutes,
+      startOfWeek, endOfWeek, isSameWeek, addDays,
+      startOfMonth, endOfMonth, isSameMonth, startOfDay, endOfDay, isSameDay, addHours
+    } from "https://esm.sh/date-fns@2.30.0?bundle";
+
+    const KINDS = [
+      { id: "servei", label: "Servei" },
+      { id: "descans", label: "Descans" },
+      { id: "altres", label: "Altres" },
+    ];
+    const toISO = (d) => new Date(d).toISOString();
+    const pad = (n) => String(n).padStart(2,"0");
+    const fmtDTLocal = (d) => `${format(d,"yyyy-MM-dd")}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const h = (mins) => +(mins/60).toFixed(2);
+
+    function loadState() { try { const raw = localStorage.getItem("bus_planner_v43"); return raw ? JSON.parse(raw) : null; } catch { return null; } }
+    function saveState(state) { try { localStorage.setItem("bus_planner_v43", JSON.stringify(state)); } catch {} }
+
+    function overlapsDay(entry, date) {
+      const dayStart = startOfDay(date);
+      const dayEnd = endOfDay(date);
+      const s = new Date(entry.start);
+      const e = new Date(entry.end);
+      return s <= dayEnd && e >= dayStart;
+    }
+    function isMultiDay(entry) {
+      const s = new Date(entry.start);
+      const e = new Date(entry.end);
+      return s.toDateString() !== e.toDateString();
+    }
+    function isStartOfService(entry, date) { return isSameDay(new Date(entry.start), date); }
+    function isEndOfService(entry, date) { return isSameDay(new Date(entry.end), date); }
+
+    function App() {
+      const persisted = loadState() || {};
+      const [entries, setEntries] = useState(persisted.entries || []);
+      const [weekRef, setWeekRef] = useState(persisted.weekRef ? new Date(persisted.weekRef) : startOfWeek(new Date(), { weekStartsOn: 1 }));
+      const [monthRef, setMonthRef] = useState(persisted.monthRef ? new Date(persisted.monthRef) : startOfMonth(new Date()));
+      const [settings, setSettings] = useState(persisted.settings || { allowReducedDailyRest: true });
+      const fileRef = useRef(null);
+
+      const [form, setForm] = useState({
+        id: null, kind: "servei", title: "", client: "", from: "", to: "",
+        start: fmtDTLocal(new Date()),
+        end: fmtDTLocal(addMinutes(new Date(), 60)),
+        notes: "",
+        useReducedRestToday: false,
+        markWeeklyRest: false,
+        weeklyRestType: "none" // "none" | "complete" | "reduced"
+      });
+
+      useEffect(() => { saveState({ entries, weekRef, monthRef, settings }); }, [entries, weekRef, monthRef, settings]);
+
+      const weekStart = startOfWeek(weekRef, { weekStartsOn: 1 });
+      const weekEnd = endOfWeek(weekRef, { weekStartsOn: 1 });
+
+      // Helpers
+      function monthGrid(start) {
+        const firstWeekStart = startOfWeek(startOfMonth(start), { weekStartsOn: 1 });
+        const lastWeekEnd = endOfWeek(endOfMonth(start), { weekStartsOn: 1 });
+        const days = [];
+        for (let d = new Date(firstWeekStart); d <= lastWeekEnd; d = addDays(d, 1)) { days.push(new Date(d)); }
+        return days;
+      }
+      const calDays = useMemo(() => monthGrid(monthRef), [monthRef]);
+
+      const monthEntries = useMemo(() => entries.filter((e) => {
+        const s = new Date(e.start), eEnd = new Date(e.end);
+        const mStart = startOfMonth(monthRef), mEnd = endOfMonth(monthRef);
+        return s <= mEnd && eEnd >= mStart;
+      }), [entries, monthRef]);
+
+      // Weekly rest heuristic (blue suggestion)
+      const mandatoryRestDays = useMemo(() => {
+        const map = new Set();
+        if (entries.length === 0) return map;
+        const windowStart = addDays(startOfMonth(monthRef), -10);
+        const windowEnd = addDays(endOfMonth(monthRef), 10);
+        const days = [];
+        for (let d = new Date(windowStart); d <= windowEnd; d = addDays(d, 1)) days.push(new Date(d));
+        function worked(date) { return entries.some(e => (e.kind === "servei" || e.kind === "altres") && overlapsDay(e, date)); }
+        let streak = 0;
+        for (let i = 0; i < days.length; i++) {
+          const d = days[i];
+          const key = format(d, "yyyy-MM-dd");
+          if (worked(d)) {
+            streak += 1;
+            if (streak >= 6 && i + 1 < days.length) {
+              const next = days[i + 1];
+              const nextKey = format(next, "yyyy-MM-dd");
+              const hasDescans = entries.some(e => e.kind === "descans" && overlapsDay(e, next));
+              if (!hasDescans) map.add(nextKey);
+            }
+          } else {
+            streak = 0;
+          }
+        }
+        return map;
+      }, [entries, monthRef]);
+
+      // ==== Daily rest (11h/9h) ====
+      function latestEndBefore(date) {
+        const candidates = entries.filter(e => e.kind !== "descans" && new Date(e.end) <= date);
+        if (candidates.length === 0) return null;
+        return new Date(Math.max(...candidates.map(e => new Date(e.end).getTime())));
+      }
+      const STANDARD_REST_H = 11;
+      const REDUCED_REST_H = 9;
+
+      function reductionsUsedSinceLastWeeklyRest(referenceStart) {
+        const ref = new Date(referenceStart);
+        // find last weekly rest (complete or reduced): any Descans entry marked weeklyRest
+        let lastWR = null;
+        for (const e of entries) {
+          if (e.kind === "descans" && e.meta?.weeklyRest) {
+            const endD = new Date(e.end);
+            if (endD < ref && (!lastWR || endD > lastWR)) lastWR = endD;
+          }
+        }
+        let count = 0;
+        for (const e of entries) {
+          if ((e.kind === "servei" || e.kind === "altres") && e.meta?.usedReducedDailyRest) {
+            const s = new Date(e.start);
+            if (!lastWR || s > lastWR) count += 1;
+          }
+        }
+        return count;
+      }
+
+      const earliestStarts = useMemo(() => {
+        const desiredStart = new Date(form.start);
+        const lastEnd = latestEndBefore(desiredStart);
+        if (!lastEnd) return { standard: null, reduced: null, reductionsUsed: 0 };
+        const standardMin = addHours(lastEnd, STANDARD_REST_H);
+        const reducedMin = addHours(lastEnd, REDUCED_REST_H);
+        const reductionsUsed = reductionsUsedSinceLastWeeklyRest(desiredStart);
+        return { standard: standardMin, reduced: reducedMin, reductionsUsed };
+      }, [form.start, entries]);
+
+      // ==== Weekly Rest Reduction & Compensation ====
+      const WEEKLY_REST_COMPLETE_H = 45;
+
+      function computeOutstandingCompensations(now = new Date()) {
+        const reduced = entries.filter(e => e.kind === "descans" && e.meta?.weeklyRest === "reduced");
+        const comps = reduced.map(e => {
+          const takenH = h(differenceInMinutes(new Date(e.end), new Date(e.start)));
+          const missing = Math.max(0, WEEKLY_REST_COMPLETE_H - takenH);
+          const wkStart = startOfWeek(new Date(e.start), { weekStartsOn: 1 });
+          const deadline = endOfWeek(addDays(wkStart, 21), { weekStartsOn: 1 });
+          const applied = e.meta?.compAppliedH || 0;
+          return {
+            id: e.id,
+            restStart: new Date(e.start),
+            restEnd: new Date(e.end),
+            takenH,
+            missingH: Math.max(0, missing - applied),
+            deadline,
+            appliedH: applied
+          };
+        });
+        return comps.filter(c => c.missingH > 0).sort((a,b)=> a.deadline - b.deadline);
+      }
+
+      const outstandingComps = useMemo(() => computeOutstandingCompensations(), [entries]);
+
+      function upsertEntry() {
+        const payload = { ...form };
+        if (!payload.start || !payload.end) return;
+        const startDate = new Date(payload.start);
+        const endDate = new Date(payload.end);
+        if (endDate <= startDate) { alert("L'hora de fi ha de ser posterior a l'hora d'inici."); return; }
+
+        // Mandatory rest-days block for Servei
+        if (payload.kind === "servei") {
+          let d = new Date(startOfDay(startDate));
+          const endDay = new Date(endOfDay(endDate));
+          while (d <= endDay) {
+            const key = format(d, "yyyy-MM-dd");
+            const hasDescans = entries.some(e => e.kind === "descans" && overlapsDay(e, d));
+            if (mandatoryRestDays.has(key) && !hasDescans) {
+              alert(`Aquest període solapa un dia marcat com a DESCANS SETMANAL OBLIGATORI (${format(d,"dd/MM/yyyy")}). Marca "Descans" aquell dia o ajusta el servei.`);
+              return;
+            }
+            d = addDays(d, 1);
+          }
+        }
+
+        // Daily Rest enforcement (for Servei/Altres)
+        if (payload.kind !== "descans") {
+          const lastEnd = latestEndBefore(startDate);
+          if (lastEnd) {
+            const minStandard = addHours(lastEnd, STANDARD_REST_H);
+            const minReduced = addHours(lastEnd, REDUCED_REST_H);
+            const wantReduced = settings.allowReducedDailyRest && payload.useReducedRestToday;
+            if (startDate < minStandard) {
+              if (wantReduced && startDate >= minReduced) {
+                const used = earliestStarts.reductionsUsed;
+                if (used >= 3) {
+                  alert(`Ja s'han fet 3 reduccions de descans diari des del darrer descans setmanal. No es pot aplicar una altra reducció.`);
+                  return;
+                }
+              } else {
+                const baseMsg = `Inici massa aviat: cal respectar ${STANDARD_REST_H} h de descans des de l'última activitat.`;
+                const extra = settings.allowReducedDailyRest
+                  ? ` Pots marcar "Aplicar reducció avui" per començar a partir de ${format(minReduced,"dd/MM HH:mm")} (màx 3 reduccions per període).`
+                  : "";
+                alert(baseMsg + "\nÚltima fi: " + format(lastEnd,"dd/MM HH:mm") + " → Inici mínim: " + format(minStandard,"dd/MM HH:mm") + "\n" + extra);
+                return;
+              }
+            }
+          }
+        }
+
+        const meta = { ...((payload.useReducedRestToday) ? { usedReducedDailyRest: true } : {}) };
+        if (payload.kind === "descans" && payload.markWeeklyRest && payload.weeklyRestType !== "none") {
+          meta.weeklyRest = payload.weeklyRestType; // "complete" | "reduced"
+          if (payload.weeklyRestType === "reduced") meta.compAppliedH = 0;
+        }
+
+        const item = { ...payload, id: payload.id || uuid(), start: toISO(startDate), end: toISO(endDate), meta };
+        setEntries((old) => {
+          const exists = old.some((x) => x.id === item.id);
+          return exists ? old.map((x) => (x.id === item.id ? item : x)) : [...old, item];
+        });
+        resetForm();
+      }
+
+      function resetForm() {
+        setForm({
+          id: null, kind: "servei", title: "", client: "", from: "", to: "",
+          start: fmtDTLocal(new Date()), end: fmtDTLocal(addMinutes(new Date(), 60)),
+          notes: "", useReducedRestToday: false, markWeeklyRest: false, weeklyRestType: "none"
+        });
+      }
+      function editEntry(e) {
+        setForm({
+          id: e.id, kind: e.kind, title: e.title||"", client: e.client||"", from: e.from||"", to: e.to||"",
+          start: fmtDTLocal(new Date(e.start)), end: fmtDTLocal(new Date(e.end)), notes: e.notes||"",
+          useReducedRestToday: !!e.meta?.usedReducedDailyRest,
+          markWeeklyRest: !!e.meta?.weeklyRest,
+          weeklyRestType: e.meta?.weeklyRest || "none"
+        });
+      }
+      function removeEntry(id) { if (!confirm("Vols eliminar aquest registre?")) return; setEntries((old) => old.filter((e) => e.id !== id)); }
+      function duplicateEntry(e) { const copy = { ...e, id: uuid() }; setEntries((old) => [...old, copy]); }
+      function shiftWeek(delta) { setWeekRef(addDays(weekStart, delta * 7)); }
+
+      function availableCompHoursForDescans(e) {
+        const dur = h(differenceInMinutes(new Date(e.end), new Date(e.start)));
+        const baseline = 24;
+        return Math.max(0, dur - baseline);
+      }
+
+      function computeOutstandingCompensationsLocal() {
+        return computeOutstandingCompensations();
+      }
+
+      function autoApplyCompensationOnDescans(e) {
+        let avail = availableCompHoursForDescans(e);
+        if (avail <= 0) { alert("Aquest descans no té hores disponibles per compensar (necessita > 24 h de durada)."); return; }
+        const comps = computeOutstandingCompensationsLocal();
+        if (comps.length === 0) { alert("No hi ha compensacions pendents."); return; }
+
+        const byId = Object.fromEntries(entries.map(x => [x.id, x]));
+        const updates = [];
+        for (const c of comps) {
+          if (avail <= 0) break;
+          const apply = Math.min(avail, c.missingH);
+          const src = byId[c.id];
+          if (src) {
+            const newMeta = { ...(src.meta||{}), compAppliedH: (src.meta?.compAppliedH||0) + apply };
+            updates.push({ id: src.id, meta: newMeta });
+            avail -= apply;
+          }
+        }
+        if (updates.length === 0) { alert("No s'ha pogut aplicar cap compensació."); return; }
+        setEntries(old => old.map(x => {
+          const up = updates.find(u => u.id === x.id);
+          if (up) return { ...x, meta: up.meta };
+          return x;
+        }));
+        alert("Compensació aplicada automàticament des d'aquest descans.");
+      }
+
+      // UI compute earliest allowed starts panel
+      const earliestPanel = (() => {
+        const desiredStart = new Date(form.start);
+        const candidates = entries.filter(e => e.kind !== "descans" && new Date(e.end) <= desiredStart);
+        const lastEnd = candidates.length ? new Date(Math.max(...candidates.map(e => new Date(e.end).getTime()))) : null;
+        return { lastEnd, std: earliestStarts.standard, red: earliestStarts.reduced, used: earliestStarts.reductionsUsed };
+      })();
+
+      return (
+        React.createElement("div", { className: "p-6 max-w-6xl mx-auto space-y-6" },
+
+          React.createElement("header", { className: "flex flex-col md:flex-row md:items-center md:justify-between gap-4" },
+            React.createElement("h1", { className: "text-2xl font-semibold" }, "AGENDA XEVI"),
+            React.createElement("div", { className: "flex items-center gap-2 flex-wrap" },
+              React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: () => shiftWeek(-1) }, "⟵ Setmana anterior"),
+              React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: () => shiftWeek(1) }, "Setmana següent ⟶"),
+              React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: () => { const blob = new Blob([JSON.stringify({ entries, weekRef, monthRef, settings }, null, 2)],{type:"application/json"}); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = "backup_v43.json"; a.click(); URL.revokeObjectURL(url); } }, "Còpia/Exporta"),
+              React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: () => fileRef.current?.click() }, "Restaura")
+            )
+          ),
+
+          React.createElement("input", { ref: fileRef, type: "file", accept: "application/json", className: "hidden",
+            onChange: (e) => { const f=e.target.files[0]; if(!f) return; const r=new FileReader(); r.onload=(ev)=>{ try{ const data=JSON.parse(ev.target.result); if(data.entries) setEntries(data.entries); if(data.weekRef) setWeekRef(new Date(data.weekRef)); if(data.monthRef) setMonthRef(new Date(data.monthRef)); if(data.settings) setSettings(data.settings); alert("Còpia restaurada."); }catch{ alert("Fitxer no vàlid."); } }; r.readAsText(f); } }
+          ),
+
+          // SETTINGS
+          React.createElement("section", { className: "rounded-2xl border p-4 space-y-2" },
+            React.createElement("div", { className: "font-medium" }, "Preferències"),
+            React.createElement("label", { className: "flex items-center gap-2 text-sm" },
+              React.createElement("input", { type: "checkbox", className: "w-4 h-4", checked: settings.allowReducedDailyRest, onChange: (e)=> setSettings(s => ({...s, allowReducedDailyRest: e.target.checked})) }),
+              "Permetre descans diari reduït a 9 h (màx 3 entre dos descansos setmanals)"
+            )
+          ),
+
+          // FORM
+          React.createElement("section", { className: "rounded-2xl border p-4 space-y-4" },
+            React.createElement("div", { className: "font-medium" }, "Afegir / editar registre"),
+            React.createElement("div", { className: "grid md:grid-cols-3 gap-3" },
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Tipus"),
+                React.createElement("select", { className: "w-full border rounded-xl p-2", value: form.kind, onChange: (e) => setForm((f) => ({ ...f, kind: e.target.value })) },
+                  KINDS.map((k) => React.createElement("option", { key: k.id, value: k.id }, k.label)))),
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Títol"),
+                React.createElement("input", { className: "w-full border rounded-xl p-2", value: form.title, onChange: (e) => setForm((f) => ({ ...f, title: e.target.value })) })),
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Client"),
+                React.createElement("input", { className: "w-full border rounded-xl p-2", value: form.client, onChange: (e) => setForm((f) => ({ ...f, client: e.target.value })) })),
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Origen"),
+                React.createElement("input", { className: "w-full border rounded-xl p-2", value: form.from, onChange: (e) => setForm((f) => ({ ...f, from: e.target.value })) })),
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Destí"),
+                React.createElement("input", { className: "w-full border rounded-xl p-2", value: form.to, onChange: (e) => setForm((f) => ({ ...f, to: e.target.value })) })),
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Inici"),
+                React.createElement("input", { type: "datetime-local", className: "w-full border rounded-xl p-2", value: form.start, onChange: (e) => setForm((f) => ({ ...f, start: e.target.value })) })),
+              React.createElement("div", null, React.createElement("label", { className: "text-sm" }, "Fi"),
+                React.createElement("input", { type: "datetime-local", className: "w-full border rounded-xl p-2", value: form.end, onChange: (e) => setForm((f) => ({ ...f, end: e.target.value })) })),
+              React.createElement("div", { className: "md:col-span-2" }, React.createElement("label", { className: "text-sm" }, "Notes"),
+                React.createElement("textarea", { className: "w-full border rounded-xl p-2", rows: 2, value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })) }))
+            ),
+
+            // Daily rest panel
+            React.createElement("div", { className: "rounded-xl bg-blue-50 border p-3 text-sm space-y-2" },
+              React.createElement("div", null, "Última fi d'activitat: ",
+                (()=>{
+                  const desiredStart = new Date(form.start);
+                  const candidates = entries.filter(e => e.kind !== "descans" && new Date(e.end) <= desiredStart);
+                  const lastEnd = candidates.length ? new Date(Math.max(...candidates.map(e => new Date(e.end).getTime()))) : null;
+                  return React.createElement("strong", null, lastEnd ? format(lastEnd,"dd/MM/yyyy HH:mm") : "—");
+                })()
+              ),
+              React.createElement("div", { className: "flex flex-col md:flex-row md:items-center md:justify-between gap-2" },
+                React.createElement("div", null,
+                  "Inici mínim (estàndard 11 h): ",
+                  React.createElement("strong", null, earliestStarts.standard ? format(earliestStarts.standard,"dd/MM/yyyy HH:mm") : "—")
+                ),
+                settings.allowReducedDailyRest && React.createElement("div", null,
+                  "Inici amb reducció (9 h): ",
+                  React.createElement("strong", null, earliestStarts.reduced ? format(earliestStarts.reduced,"dd/MM/yyyy HH:mm") : "—"),
+                  " · Reduccions utilitzades: ",
+                  React.createElement("strong", null, `${earliestStarts.reductionsUsed}/3`)
+                ),
+                settings.allowReducedDailyRest && React.createElement("label", { className: "flex items-center gap-2" },
+                  React.createElement("input", { type: "checkbox", className: "w-4 h-4", checked: form.useReducedRestToday, onChange: (e)=> setForm(f => ({...f, useReducedRestToday: e.target.checked})) }),
+                  "Aplicar reducció avui"
+                )
+              )
+            ),
+
+            // Weekly rest marking (Descans only)
+            form.kind === "descans" && React.createElement("div", { className: "rounded-2xl bg-amber-50 border p-3 text-sm space-y-2" },
+              React.createElement("div", { className: "font-medium" }, "Descans setmanal"),
+              React.createElement("label", { className: "flex items-center gap-2" },
+                React.createElement("input", { type: "checkbox", className: "w-4 h-4", checked: form.markWeeklyRest, onChange: (e)=> setForm(f=>({...f, markWeeklyRest: e.target.checked})) }),
+                "Marcar aquest registre com a descans setmanal"
+              ),
+              form.markWeeklyRest && React.createElement("div", { className: "flex items-center gap-4" },
+                React.createElement("label", { className: "flex items-center gap-2" },
+                  React.createElement("input", { type: "radio", name: "wr", checked: form.weeklyRestType==="complete", onChange: ()=> setForm(f=>({...f, weeklyRestType:"complete"})) }),
+                  "Complet (≥45 h)"
+                ),
+                React.createElement("label", { className: "flex items-center gap-2" },
+                  React.createElement("input", { type: "radio", name: "wr", checked: form.weeklyRestType==="reduced", onChange: ()=> setForm(f=>({...f, weeklyRestType:"reduced"})) }),
+                  "Reduït (24–<45 h) — requereix compensació"
+                ),
+                React.createElement("div", { className: "text-xs opacity-70" }, `Durada d'aquest descans: ${
+                  h(differenceInMinutes(new Date(form.end), new Date(form.start)))
+                } h`)
+              )
+            ),
+
+            React.createElement("div", { className: "flex gap-2" },
+              React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: upsertEntry }, form.id ? "Desar canvis" : "Afegir"),
+              form.id && React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: resetForm }, "Cancel·lar")
+            )
+          ),
+
+          // OUTSTANDING COMPENSATIONS
+          React.createElement("section", { className: "rounded-2xl border p-4 space-y-3" },
+            React.createElement("div", { className: "font-medium" }, "Compensacions pendents de descans setmanal reduït"),
+            outstandingComps.length === 0
+              ? React.createElement("div", { className: "text-sm opacity-70" }, "— Cap compensació pendent —")
+              : React.createElement("div", { className: "space-y-2" },
+                  outstandingComps.map(c => {
+                    const overdue = new Date() > c.deadline;
+                    return React.createElement("div", { key: c.id, className: `rounded-xl border p-3 text-sm ${overdue ? 'border-red-500' : ''}` },
+                      React.createElement("div", null, `Descans reduït: ${format(c.restStart,"dd/MM HH:mm")} → ${format(c.restEnd,"dd/MM HH:mm")} · pres ${c.takenH} h`),
+                      React.createElement("div", null, `Compensació pendent: ${c.missingH} h · límit: ${format(c.deadline,"dd/MM/yyyy")}`),
+                      overdue && React.createElement("div", { className: "text-red-600" }, "⚠️ Compensació fora de termini"),
+                    );
+                  })
+                ),
+            React.createElement("div", { className: "text-xs opacity-70" }, "Per compensar hores directament des d'un descans llarg, usa el botó «Aplicar compensació» del registre (vegeu la llista setmanal).")
+          ),
+
+          // CALENDARI (legend removed for a cleaner look)
+          React.createElement("section", { className: "rounded-2xl border p-4 space-y-3" },
+            React.createElement("div", { className: "flex items-center justify-between" },
+              React.createElement("div", { className: "font-medium" }, `Calendari (${format(monthRef, "LLLL yyyy")})`),
+              React.createElement("div", { className: "flex gap-2" },
+                React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: () => setMonthRef(addDays(startOfMonth(monthRef), -7)) }, "⟵"),
+                React.createElement("button", { className: "px-3 py-2 rounded-xl border", onClick: () => setMonthRef(addDays(startOfMonth(monthRef), 31)) }, "⟶")
+              )
+            ),
+            React.createElement("div", { className: "grid grid-cols-7 gap-1" },
+              calDays.map((d,i)=>{
+                const inMonth = isSameMonth(d, monthRef);
+                const items = monthEntries.filter((e) => overlapsDay(e, d));
+                const serveis = items.filter(e => e.kind === "servei");
+                const descansos = items.filter(e => e.kind === "descans");
+                const altres = items.filter(e => e.kind === "altres");
+                const key = format(d, "yyyy-MM-dd");
+                let bg = "bg-green-500 text-white";
+                if (mandatoryRestDays.has(key) && descansos.length === 0) bg = "bg-blue-500 text-white";
+                if (altres.length > 0) bg = "bg-red-500 text-white";
+                if (serveis.length > 0) bg = serveis.some(e=>isMultiDay(e)) ? "bg-purple-600 text-white" : "bg-red-500 text-white";
+                if (descansos.length > 0) bg = "bg-yellow-400 text-black";
+                let border = "";
+                const multi = serveis.filter(isMultiDay);
+                const startHere = multi.some(e => isStartOfService(e, d));
+                const endHere = multi.some(e => isEndOfService(e, d));
+                if (startHere || endHere) border = " border-2 border-purple-800 ";
+                const roundL = startHere ? " rounded-l-2xl " : "";
+                const roundR = endHere ? " rounded-r-2xl " : "";
+                const cls = `aspect-square w-full flex items-center justify-center ${bg} ${border} ${roundL} ${roundR} ${inMonth ? "" : " opacity-30"} `;
+                const tipLines = items.map(e => {
+                  const tag = e.kind === "servei" ? (isMultiDay(e) ? "Servei (multi-dia)" : "Servei") : e.kind === "descans" ? ("Descans" + (e.meta?.weeklyRest ? ` setmanal (${e.meta.weeklyRest})` : "")) : "Altres";
+                  const who = e.client ? ` · ${e.client}` : "";
+                  return `${tag}${who}`;
+                });
+                if (mandatoryRestDays.has(key) && descansos.length === 0) tipLines.push("Descans setmanal obligatori (recomanat)");
+                return React.createElement("div", { key:i, className: cls, title: tipLines.join(" | ") },
+                  React.createElement("span", { className: "text-sm font-medium" }, format(d, "d"))
+                );
+              })
+            )
+          ),
+
+          // AGENDA SETMANAL
+          React.createElement("section", { className: "rounded-2xl border p-4 space-y-4" },
+            React.createElement("div", { className: "font-medium" }, "Agenda de la setmana"),
+            React.createElement("div", { className: "grid md:grid-cols-2 gap-3" },
+              [...Array(7)].map((_, i) => {
+                const d = addDays(weekStart, i);
+                const list = entries
+                  .filter((e) => overlapsDay(e, d))
+                  .sort((a,b)=> new Date(a.start)-new Date(b.start));
+                return React.createElement("div", { key: i, className: "rounded-xl bg-gray-50 p-3 space-y-2" },
+                  React.createElement("div", { className: "font-semibold" }, format(d, "EEEE dd/MM/yyyy")),
+                  list.length === 0 && React.createElement("div", { className: "text-sm opacity-60" }, "— Cap registre —"),
+                  list.map((e) => {
+                    const isDescans = e.kind === "descans";
+                    const canComp = isDescans && availableCompHoursForDescans(e) > 0 && computeOutstandingCompensationsLocal().length > 0;
+                    const durH = h(differenceInMinutes(new Date(e.end), new Date(e.start)));
+                    return React.createElement("div", { key: e.id, className: "rounded-xl bg-white border p-3 space-y-1" },
+                      React.createElement("div", { className: "flex items-center justify-between gap-2" },
+                        React.createElement("div", { className: "text-sm" },
+                          React.createElement("div", { className: "font-medium" }, e.title || e.client || "(sense títol)",
+                            isMultiDay(e) ? React.createElement("span", { className: "ml-2 text-xs px-1.5 py-0.5 rounded bg-gray-100 border" }, "multi-dia") : null
+                          ),
+                          React.createElement("div", { className: "opacity-70" }, `${format(new Date(e.start), "dd/MM HH:mm")} → ${format(new Date(e.end), "dd/MM HH:mm")} · ${KINDS.find(k=>k.id===e.kind)?.label}`)
+                        ),
+                        React.createElement("div", { className: "flex gap-2" },
+                          canComp && React.createElement("button", { className: "px-2 py-1 text-sm rounded-lg border", onClick: () => autoApplyCompensationOnDescans(e) }, "Aplicar compensació"),
+                          React.createElement("button", { className: "px-2 py-1 text-sm rounded-lg border", onClick: () => editEntry(e) }, "Editar"),
+                          React.createElement("button", { className: "px-2 py-1 text-sm rounded-lg border", onClick: () => duplicateEntry(e) }, "Duplicar"),
+                          React.createElement("button", { className: "px-2 py-1 text-sm rounded-lg border", onClick: () => removeEntry(e.id) }, "Esborrar")
+                        )
+                      ),
+                      isDescans && e.meta?.weeklyRest && React.createElement("div", { className: "text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border" },
+                        `descans setmanal (${e.meta.weeklyRest}) · ${durH} h`,
+                        e.meta.weeklyRest === "reduced" ? ` · comp. aplicada: ${e.meta?.compAppliedH||0} h` : ""
+                      ),
+                      (e.kind === "servei" || e.kind === "altres") && e.meta?.usedReducedDailyRest && React.createElement("div", { className: "text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border" }, "amb reducció diària (9 h)"),
+                      e.notes && React.createElement("div", { className: "text-xs opacity-80" }, "Notes: ", e.notes)
+                    );
+                  })
+                );
+              })
+            )
+          ),
+
+          React.createElement("footer", { className: "text-xs opacity-70 text-center" }, `© ${new Date().getFullYear()} AGENDA XEVI — v4.3`)
+        )
+      );
+    }
+
+    const root = createRoot(document.getElementById("root"));
+    root.render(React.createElement(App));
+  </script>
+
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(()=>{});
+  });
+}
+</script>
+
+
+<script>
+(function () {
+  function parseLocal(v){if(!v)return null;var p=v.split('T');var d=p[0].split('-').map(Number);var t=(p[1]||'00:00').split(':').map(Number);var x=new Date();x.setFullYear(d[0],d[1]-1,d[2]);x.setHours(t[0]||0,t[1]||0,0,0);return x;}
+  function overlaps(a1,a2,b1,b2){return a1<=b2 && a2>=b1;}
+  function loadEntries(){var entries=[];try{var keys=Object.keys(localStorage);for(var i=0;i<keys.length;i++){var k=keys[i];if(k.toLowerCase().includes('agenda')||k.toLowerCase().includes('xevi')){var obj=JSON.parse(localStorage.getItem(k)||'{}');if(obj&&Array.isArray(obj.entries)){entries=obj.entries;break;}}}}catch(e){}return entries;}
+  function injectWeekdayLegend(){var labels='DL (Dilluns) · DM (Dimarts) · DC (Dimecres) · DJ (Dijous) · DV (Divendres) · DS (Dissabte) · DG (Diumenge)';var legend=document.querySelector('.legend')||document.querySelector('#legend')||document.body;if(!legend)return;if(!document.querySelector('[data-weekday-legend=\"1\"]')){var extra=document.createElement('div');extra.setAttribute('data-weekday-legend','1');extra.style.marginTop='8px';extra.style.fontSize='12px';extra.style.color='#6b7280';extra.innerHTML='<strong>Dies:</strong> '+labels;legend.parentNode.insertBefore(extra,legend.nextSibling);}}
+  function setupNoOverlapGuard(){var saveBtn=document.getElementById('btn-save')||document.getElementById('btnSave');if(!saveBtn)return;function isAddMode(){var mode=(document.getElementById('mode')?.textContent||'').toLowerCase();var btnTxt=(saveBtn.textContent||'').toLowerCase();return mode.includes('afegir')||btnTxt.includes('afegir');}
+    function validateNoOverlap(){var startEl=document.querySelector('#f-start, #start');var endEl=document.querySelector('#f-end, #end');var kindEl=document.querySelector('#f-kind, #kind');if(!startEl||!endEl||!kindEl)return true;var kindVal=(kindEl.value||'').toLowerCase();if(kindVal!=='servei'||!isAddMode())return true;var s=parseLocal(startEl.value);var e=parseLocal(endEl.value);if(!s||!e||e<=s)return true;var entries=loadEntries()||[];for(var i=0;i<entries.length;i++){var it=entries[i];if(!it||it.kind!=='servei')continue;var is=new Date(it.start),ie=new Date(it.end);if(overlaps(s,e,is,ie)){alert('⚠️ Ja hi ha un SERVEI que cobreix algun d’aquests dies/hores (multi-dia inclòs).\\n\\nSolució: modifica o esborra el servei existent, o tria un altre interval.');return false;}}return true;}
+    saveBtn.addEventListener('click',function(ev){if(!validateNoOverlap()){ev.stopImmediatePropagation();ev.preventDefault();return false;}},true);}
+  if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',function(){setupNoOverlapGuard();injectWeekdayLegend();});}else{setupNoOverlapGuard();injectWeekdayLegend();}
+})();
+</script>
+
+</body>
+</html>
